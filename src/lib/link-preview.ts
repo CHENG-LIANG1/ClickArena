@@ -4,7 +4,27 @@ import { isIP } from "node:net";
 import * as cheerio from "cheerio";
 
 import type { LinkPreview } from "./types";
-import { normalizeHttpUrlInput } from "./url";
+import { identifySupportedLink, normalizeHttpUrlInput } from "./url";
+
+const TRACKING_PARAMS = new Set([
+  "dclid",
+  "fbclid",
+  "gclid",
+  "igshid",
+  "mc_cid",
+  "mc_eid",
+  "msclkid",
+  "ref_src",
+]);
+
+function removeTrackingParams(url: URL) {
+  for (const key of [...url.searchParams.keys()]) {
+    const normalized = key.toLowerCase();
+    if (normalized.startsWith("utm_") || TRACKING_PARAMS.has(normalized)) {
+      url.searchParams.delete(key);
+    }
+  }
+}
 
 function isPrivateAddress(address: string) {
   const normalized = address.toLowerCase();
@@ -25,9 +45,38 @@ export function normalizePublicUrl(input: string) {
   const url = normalizeHttpUrlInput(input);
   if (url.username || url.password) throw new Error("credentials_not_allowed");
   url.hash = "";
-  ["utm_source", "utm_medium", "utm_campaign", "utm_term", "utm_content", "fbclid", "gclid"].forEach(
-    (key) => url.searchParams.delete(key),
-  );
+  removeTrackingParams(url);
+  url.searchParams.sort();
+  if (url.pathname !== "/") url.pathname = url.pathname.replace(/\/+$/, "");
+  return url;
+}
+
+export function canonicalizePublicUrl(input: URL) {
+  const url = new URL(input);
+  const host = url.hostname.toLowerCase().replace(/^www\./, "");
+  const parts = url.pathname.split("/").filter(Boolean);
+
+  url.protocol = "https:";
+  url.hostname = host;
+  url.port = "";
+  url.hash = "";
+  removeTrackingParams(url);
+
+  if (host === "x.com" || host === "twitter.com") {
+    url.hostname = "x.com";
+    url.search = "";
+    if (parts[0]) parts[0] = parts[0].toLowerCase();
+    if (parts[1]?.toLowerCase() === "status") parts[1] = "status";
+    url.pathname = parts.length ? `/${parts.join("/")}` : "/";
+  } else if (host === "github.com" && identifySupportedLink(url).platform === "github") {
+    url.search = "";
+    url.pathname = `/${parts.slice(0, identifySupportedLink(url).type === "github_repository" ? 2 : 1).map((part) => part.toLowerCase()).join("/")}`;
+  } else if (host === "xiaohongshu.com" || host.endsWith(".xiaohongshu.com")) {
+    url.hostname = "xiaohongshu.com";
+    url.search = "";
+  }
+
+  url.searchParams.sort();
   if (url.pathname !== "/") url.pathname = url.pathname.replace(/\/+$/, "");
   return url;
 }
@@ -45,38 +94,11 @@ async function assertPublicHost(url: URL) {
 }
 
 export function classifyLink(url: URL): Omit<LinkPreview, "title" | "description" | "imageUrl"> {
-  const host = url.hostname.toLowerCase().replace(/^www\./, "");
-  const parts = url.pathname.split("/").filter(Boolean);
-
-  if (host === "x.com" || host === "twitter.com") {
-    const handle = parts[0] ? `@${parts[0]}` : null;
-    const isPost = parts[1] === "status" && Boolean(parts[2]);
-    return {
-      url: url.toString(),
-      canonicalUrl: url.toString(),
-      platform: "x",
-      type: isPost ? "x_post" : "x_profile",
-      creatorHandle: handle,
-    };
-  }
-
-  if (host === "xiaohongshu.com" || host.endsWith(".xiaohongshu.com") || host === "xhslink.com") {
-    const isProfile = url.pathname.includes("/user/profile/");
-    return {
-      url: url.toString(),
-      canonicalUrl: url.toString(),
-      platform: "xiaohongshu",
-      type: isProfile ? "xiaohongshu_profile" : "xiaohongshu_post",
-      creatorHandle: null,
-    };
-  }
-
+  const canonicalUrl = canonicalizePublicUrl(url).toString();
   return {
     url: url.toString(),
-    canonicalUrl: url.toString(),
-    platform: "website",
-    type: "website",
-    creatorHandle: null,
+    canonicalUrl,
+    ...identifySupportedLink(url),
   };
 }
 
@@ -102,7 +124,7 @@ export async function createLinkPreview(input: string): Promise<LinkPreview> {
 
   try {
     const response = await fetch(url, {
-      headers: { "user-agent": "AI-Arena-Link-Preview/1.0" },
+      headers: { "user-agent": "Click-Arena-Link-Preview/1.0" },
       redirect: "error",
       signal: AbortSignal.timeout(5000),
     });
@@ -113,10 +135,16 @@ export async function createLinkPreview(input: string): Promise<LinkPreview> {
     }
     const html = (await response.text()).slice(0, 1_500_000);
     const $ = cheerio.load(html);
-    const title =
+    const fetchedTitle =
       $('meta[property="og:title"]').attr("content")?.trim() ||
       $("title").first().text().trim() ||
       url.hostname;
+    const githubParts = url.pathname.split("/").filter(Boolean);
+    const title = classified.platform === "github"
+      ? classified.type === "github_repository"
+        ? githubParts.slice(0, 2).join("/")
+        : fetchedTitle.replace(/\s*[·|]\s*GitHub.*$/i, "").trim() || `@${githubParts[0]}`
+      : fetchedTitle;
     const description =
       $('meta[property="og:description"]').attr("content")?.trim() ||
       $('meta[name="description"]').attr("content")?.trim() ||
@@ -129,6 +157,16 @@ export async function createLinkPreview(input: string): Promise<LinkPreview> {
       imageUrl: imageUrl ? new URL(imageUrl, url).toString() : null,
     };
   } catch {
+    if (classified.platform === "github") {
+      const parts = url.pathname.split("/").filter(Boolean);
+      const repository = classified.type === "github_repository";
+      return {
+        ...classified,
+        title: repository ? parts.slice(0, 2).join("/") : `@${parts[0]} on GitHub`,
+        description: repository ? "GitHub repository" : "GitHub profile",
+        imageUrl: null,
+      };
+    }
     return {
       ...classified,
       title: url.hostname,

@@ -36,11 +36,12 @@ export async function POST(request: NextRequest) {
     const insertedVisitors = await tx
       .insert(visitors)
       .values({ id: identity.visitorId })
-      .onConflictDoUpdate({
-        target: visitors.id,
-        set: { lastSeenAt: new Date() },
-      })
-      .returning({ id: visitors.id, firstSeenAt: visitors.firstSeenAt });
+      .onConflictDoNothing()
+      .returning({ id: visitors.id });
+    await tx
+      .update(visitors)
+      .set({ lastSeenAt: new Date() })
+      .where(eq(visitors.id, identity.visitorId));
     await tx
       .insert(visitorSessions)
       .values({ id: identity.sessionId, visitorId: identity.visitorId })
@@ -59,13 +60,12 @@ export async function POST(request: NextRequest) {
       .update(siteCounters)
       .set({
         totalPageViews: sql`${siteCounters.totalPageViews} + 1`,
-        totalVisitors: identity.isNewVisitor
+        totalVisitors: insertedVisitors.length > 0
           ? sql`${siteCounters.totalVisitors} + 1`
           : siteCounters.totalVisitors,
         updatedAt: new Date(),
       })
       .where(eq(siteCounters.id, 1));
-    void insertedVisitors;
   });
 
   const response = NextResponse.json({ stats: await getPublicStats() });

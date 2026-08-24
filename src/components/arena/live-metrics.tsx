@@ -11,7 +11,6 @@ export function LiveMetrics({ stats, copy }: { stats: PublicStats; copy: Copy })
   const items = [
     { key: "online", value: stats.online, label: copy.online },
     { key: "visitors", value: stats.visitors, label: copy.visitors },
-    { key: "pv", value: stats.pageViews, label: copy.todayPv },
     { key: "boosts", value: stats.boosts, label: copy.boosts },
     {
       key: "outbound",

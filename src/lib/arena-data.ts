@@ -9,7 +9,8 @@ import {
   siteCounters,
   visitorSessions,
 } from "@/db/schema";
-import type { ArenaListing, PublicStats } from "./types";
+import { identifySupportedLink } from "./url";
+import type { ArenaListing, LinkPlatform, PublicStats } from "./types";
 
 export async function getLeaderboard(): Promise<ArenaListing[]> {
   const rows = await db
@@ -18,15 +19,18 @@ export async function getLeaderboard(): Promise<ArenaListing[]> {
       slug: listings.slug,
       titleZh: listings.titleZh,
       titleEn: listings.titleEn,
+      canonicalUrl: listings.canonicalUrl,
       descriptionZh: listings.descriptionZh,
       descriptionEn: listings.descriptionEn,
       coverUrl: listings.coverUrl,
       creatorName: listings.creatorName,
       creatorHandle: listings.creatorHandle,
       category: listings.category,
+      status: listings.status,
       totalValidBoosts: listings.totalValidBoosts,
       approvedAt: listings.approvedAt,
       primaryLinkTargetId: linkTargets.id,
+      primaryPlatform: linkTargets.platform,
       totalVisits: linkTargets.totalVisits,
       uniqueVisitors: linkTargets.uniqueVisitors,
     })
@@ -43,8 +47,13 @@ export async function getLeaderboard(): Promise<ArenaListing[]> {
     )
     .limit(50);
 
-  return rows.map((row) => ({
+  return rows.map(({ canonicalUrl, ...row }) => ({
     ...row,
+    status: row.status as ArenaListing["status"],
+    primaryPlatform: row.primaryPlatform as LinkPlatform | null,
+    primaryLinkType: row.primaryLinkTargetId
+      ? identifySupportedLink(new URL(canonicalUrl)).type
+      : null,
     approvedAt: row.approvedAt?.toISOString() ?? null,
     totalVisits: row.totalVisits ?? 0,
     uniqueVisitors: row.uniqueVisitors ?? 0,

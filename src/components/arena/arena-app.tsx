@@ -1,10 +1,11 @@
 "use client";
 
-import { ArrowUpRight, Link2, X } from "lucide-react";
+import { ArrowUpRight, CircleDashed, Link2, X } from "lucide-react";
 import { AnimatePresence, LayoutGroup, motion } from "motion/react";
 import { type FormEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { getMessages } from "@/lib/i18n";
+import { getComboTier, keepFrozenOrder } from "@/lib/combo";
 import type { ArenaListing, Locale, PublicStats } from "@/lib/types";
 import { normalizeHttpUrlInput } from "@/lib/url";
 import { Button } from "@/components/ui/button";
@@ -15,9 +16,13 @@ import { ImpactCanvas, type ImpactCanvasHandle } from "./impact-canvas";
 import { LanguageSwitch } from "./language-switch";
 import { LeaderboardCard } from "./leaderboard-card";
 import { LiveMetrics } from "./live-metrics";
+import { PlatformIcon } from "./platform-icon";
 import { SubmissionModal } from "./submission-modal";
+import { ThemeSwitch } from "./theme-switch";
 
 type BoardTab = "permanent" | "trending" | "latest";
+const COMBO_IDLE_MS = 900;
+
 export function ArenaApp({
   initialListings,
   initialStats,
@@ -33,9 +38,13 @@ export function ArenaApp({
   const [submissionOpen, setSubmissionOpen] = useState(false);
   const [submissionUrl, setSubmissionUrl] = useState("");
   const [notice, setNotice] = useState("");
-  const [pending, setPending] = useState<Record<string, number>>({});
   const [sessionBoosts, setSessionBoosts] = useState<Record<string, number>>({});
-  const [combo, setCombo] = useState({ listingId: "", count: 0, lastAt: 0 });
+  const [combo, setCombo] = useState({ listingId: "", count: 0, lastAt: 0, x: 0, y: 0 });
+  const [comboResult, setComboResult] = useState({ listingId: "", count: 0, key: 0 });
+  const [frozenRanking, setFrozenRanking] = useState<{
+    tab: BoardTab;
+    listingIds: string[];
+  } | null>(null);
 
   const copy = getMessages(locale);
   const canvasRef = useRef<ImpactCanvasHandle>(null);
@@ -43,7 +52,19 @@ export function ArenaApp({
   const timerRef = useRef(new Map<string, ReturnType<typeof setTimeout>>());
   const comboRef = useRef(combo);
   const comboResetRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const comboResultResetRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const pageViewSentRef = useRef(false);
+
+  const refreshLeaderboard = useCallback(async () => {
+    try {
+      const response = await fetch("/api/leaderboard", { cache: "no-store" });
+      if (!response.ok) return;
+      const data = (await response.json()) as { listings: ArenaListing[] };
+      setListings(data.listings);
+    } catch {
+      // The submitted card is already added optimistically; refresh is best-effort.
+    }
+  }, []);
 
   useEffect(() => {
     const stored = window.localStorage.getItem("arena_locale");
@@ -88,6 +109,7 @@ export function ArenaApp({
     const heartbeat = () => {
       if (document.visibilityState === "visible") {
         void fetch("/api/analytics/heartbeat", { method: "POST" }).catch(() => undefined);
+        void refreshLeaderboard();
       }
     };
     const heartbeatInterval = window.setInterval(heartbeat, 60_000);
@@ -101,14 +123,18 @@ export function ArenaApp({
       } catch {
         // Live refresh is best-effort.
       }
+      void refreshLeaderboard();
     }, 10_000);
+    const refreshOnFocus = () => void refreshLeaderboard();
+    window.addEventListener("focus", refreshOnFocus);
     document.addEventListener("visibilitychange", heartbeat);
     return () => {
       window.clearInterval(heartbeatInterval);
       window.clearInterval(statsInterval);
+      window.removeEventListener("focus", refreshOnFocus);
       document.removeEventListener("visibilitychange", heartbeat);
     };
-  }, []);
+  }, [refreshLeaderboard]);
 
   useEffect(() => {
     if (!notice) return;
@@ -119,19 +145,29 @@ export function ArenaApp({
   const sortedListings = useMemo(() => {
     const result = [...listings];
     if (tab === "latest") {
-      return result.sort(
+      result.sort(
         (a, b) => new Date(b.approvedAt || 0).getTime() - new Date(a.approvedAt || 0).getTime(),
       );
-    }
-    if (tab === "trending") {
-      return result.sort(
+    } else if (tab === "trending") {
+      result.sort(
         (a, b) =>
           (sessionBoosts[b.id] || 0) - (sessionBoosts[a.id] || 0) ||
           b.totalValidBoosts - a.totalValidBoosts,
       );
+    } else {
+      result.sort((a, b) => b.totalValidBoosts - a.totalValidBoosts);
     }
-    return result.sort((a, b) => b.totalValidBoosts - a.totalValidBoosts);
-  }, [listings, sessionBoosts, tab]);
+    return frozenRanking?.tab === tab
+      ? keepFrozenOrder(result, frozenRanking.listingIds)
+      : result;
+  }, [frozenRanking, listings, sessionBoosts, tab]);
+
+  const leaderBoosts = useMemo(
+    () => listings.reduce((highest, listing) => Math.max(highest, listing.totalValidBoosts), 0),
+    [listings],
+  );
+  const boostsToFirst = leaderBoosts + 1;
+  const heroNumber = new Intl.NumberFormat(locale === "zh" ? "zh-CN" : "en-US");
 
   const scheduleFlush = useCallback((listingId: string, flush: (id: string) => void) => {
     if (timerRef.current.has(listingId)) return;
@@ -184,10 +220,6 @@ export function ArenaApp({
       setStats((current) => ({ ...current, boosts: Math.max(0, current.boosts - batch.length) }));
       setNotice(locale === "zh" ? "网络波动，本批助推未确认" : "Network issue: this boost batch was not confirmed");
     } finally {
-      setPending((current) => ({
-        ...current,
-        [listingId]: Math.max(0, (current[listingId] || 0) - batch.length),
-      }));
       if ((queueRef.current.get(listingId) || []).length) {
         scheduleFlush(listingId, (id) => void flushBoosts(id));
       }
@@ -197,24 +229,51 @@ export function ArenaApp({
   function boost(listingId: string, event: React.MouseEvent<HTMLButtonElement>) {
     const now = event.timeStamp;
     const previous = comboRef.current;
+    const continuingCombo =
+      previous.listingId === listingId && now - previous.lastAt <= COMBO_IDLE_MS;
+    const rectangle = event.currentTarget.getBoundingClientRect();
     const nextCombo = {
       listingId,
-      count: previous.listingId === listingId && now - previous.lastAt <= 800 ? previous.count + 1 : 1,
+      count: continuingCombo ? previous.count + 1 : 1,
       lastAt: now,
+      x: rectangle.left + rectangle.width / 2,
+      y: rectangle.top + rectangle.height / 2,
     };
+    if (!continuingCombo) {
+      setFrozenRanking({ tab, listingIds: sortedListings.map((listing) => listing.id) });
+    }
     comboRef.current = nextCombo;
     setCombo(nextCombo);
+    setComboResult((current) =>
+      current.count > 0 ? { listingId: "", count: 0, key: current.key } : current,
+    );
+    if (comboResultResetRef.current) {
+      clearTimeout(comboResultResetRef.current);
+      comboResultResetRef.current = null;
+    }
     if (comboResetRef.current) clearTimeout(comboResetRef.current);
     comboResetRef.current = setTimeout(() => {
-      comboRef.current = { listingId: "", count: 0, lastAt: 0 };
+      const finished = comboRef.current;
+      if (finished.count > 1) {
+        const key = Date.now();
+        setComboResult({ listingId: finished.listingId, count: finished.count, key });
+        canvasRef.current?.settle(finished.x, finished.y, getComboTier(finished.count));
+        comboResultResetRef.current = setTimeout(() => {
+          setComboResult((current) =>
+            current.key === key ? { listingId: "", count: 0, key } : current,
+          );
+        }, 1500);
+      }
+      comboRef.current = { listingId: "", count: 0, lastAt: 0, x: 0, y: 0 };
       setCombo(comboRef.current);
-    }, 900);
+      setFrozenRanking(null);
+    }, COMBO_IDLE_MS);
 
-    const rectangle = event.currentTarget.getBoundingClientRect();
     canvasRef.current?.burst(
-      rectangle.left + rectangle.width / 2,
-      rectangle.top + rectangle.height / 2,
-      Math.min(2.4, 1 + nextCombo.count / 24),
+      nextCombo.x,
+      nextCombo.y,
+      Math.min(3.2, 1 + nextCombo.count / 18),
+      getComboTier(nextCombo.count),
     );
 
     setListings((current) =>
@@ -225,13 +284,26 @@ export function ArenaApp({
       ),
     );
     setStats((current) => ({ ...current, boosts: current.boosts + 1 }));
-    setPending((current) => ({ ...current, [listingId]: (current[listingId] || 0) + 1 }));
     setSessionBoosts((current) => ({ ...current, [listingId]: (current[listingId] || 0) + 1 }));
 
     const queue = queueRef.current.get(listingId) || [];
     queue.push(crypto.randomUUID());
     queueRef.current.set(listingId, queue);
     scheduleFlush(listingId, (id) => void flushBoosts(id));
+  }
+
+  function visit(listingId: string) {
+    setListings((current) =>
+      current.map((listing) =>
+        listing.id === listingId
+          ? { ...listing, totalVisits: listing.totalVisits + 1 }
+          : listing,
+      ),
+    );
+    setStats((current) => ({
+      ...current,
+      outboundVisits: current.outboundVisits + 1,
+    }));
   }
 
   function openSubmission(value = "") {
@@ -260,16 +332,21 @@ export function ArenaApp({
             <span>{copy.brand}</span>
           </a>
           <LiveMetrics stats={stats} copy={copy} />
-          <LanguageSwitch locale={locale} onChange={setLocale} />
+          <div className="header-controls">
+            <LanguageSwitch locale={locale} onChange={setLocale} />
+            <ThemeSwitch locale={locale} />
+          </div>
         </div>
       </header>
 
       <section className="arena-hero" id="top">
         <h1>
           <span>{copy.headlineLead}</span>
-          <strong>{copy.headlineStrong}<sup>*</sup></strong>
+          <strong><em>{heroNumber.format(boostsToFirst)}</em> {copy.headlineStrong}</strong>
         </h1>
-        <p className="hero-note">{copy.heroNote}</p>
+        <p className="hero-note">
+          {copy.heroLeader} · {heroNumber.format(leaderBoosts)} {copy.heroLeaderUnit}
+        </p>
         <p className="hero-pitch">{copy.subline}</p>
         <form className="submit-bar" onSubmit={submitHero} noValidate>
           <div className="submit-control">
@@ -291,7 +368,27 @@ export function ArenaApp({
             </Button>
           </div>
         </form>
-        <p className="submit-hint">{copy.submitHint}</p>
+        <div
+          className="supported-platforms"
+          aria-label={`${copy.submitHint}: X, ${copy.platformXiaohongshu}, GitHub, ${copy.otherPublicUrl}`}
+        >
+          <span className="supported-platforms-label">{copy.submitHint}</span>
+          <span className="platform-token platform-token-x platform-token-icon-only" aria-label="X" title="X">
+            <PlatformIcon platform="x" />
+          </span>
+          <span className="platform-token platform-token-xiaohongshu">
+            <PlatformIcon platform="xiaohongshu" />
+            {copy.platformXiaohongshu}
+          </span>
+          <span className="platform-token platform-token-github">
+            <PlatformIcon platform="github" />
+            GitHub
+          </span>
+          <span className="platform-token platform-token-any">
+            <Link2 aria-hidden="true" />
+            {copy.otherPublicUrl}
+          </span>
+        </div>
       </section>
 
       <section className="board-section" id="board">
@@ -304,18 +401,44 @@ export function ArenaApp({
           <LayoutGroup>
             <div className="leaderboard-list">
               <AnimatePresence initial={false}>
-                {sortedListings.map((listing, index) => (
-                  <LeaderboardCard
-                    key={listing.id}
-                    listing={listing}
-                    rank={index + 1}
-                    locale={locale}
-                    copy={copy}
-                    combo={combo.listingId === listing.id ? combo.count : 0}
-                    pending={pending[listing.id] || 0}
-                    onBoost={(event) => boost(listing.id, event)}
-                  />
-                ))}
+                {sortedListings.length ? (
+                  sortedListings.map((listing, index) => (
+                    <LeaderboardCard
+                      key={listing.id}
+                      listing={listing}
+                      rank={index + 1}
+                      locale={locale}
+                      copy={copy}
+                      combo={combo.listingId === listing.id ? combo.count : 0}
+                      settledCombo={comboResult.listingId === listing.id ? comboResult.count : 0}
+                      settlementKey={comboResult.listingId === listing.id ? comboResult.key : 0}
+                      onVisit={() => visit(listing.id)}
+                      onBoost={(event) => boost(listing.id, event)}
+                    />
+                  ))
+                ) : (
+                  <motion.div
+                    key="empty-board"
+                    className="empty-board"
+                    initial={{ opacity: 0, y: 12 }}
+                    animate={{ opacity: 1, y: 0 }}
+                    exit={{ opacity: 0 }}
+                  >
+                    <div className="empty-board-mark" aria-hidden="true">
+                      <CircleDashed />
+                      <span>01</span>
+                    </div>
+                    <div className="empty-board-copy">
+                      <span>{copy.emptyEyebrow}</span>
+                      <h2>{copy.emptyTitle}</h2>
+                      <p>{copy.emptyBody}</p>
+                    </div>
+                    <Button type="button" size="lg" onClick={() => openSubmission()}>
+                      {copy.emptyAction}
+                      <ArrowUpRight data-icon="inline-end" aria-hidden="true" />
+                    </Button>
+                  </motion.div>
+                )}
               </AnimatePresence>
             </div>
           </LayoutGroup>
@@ -334,7 +457,11 @@ export function ArenaApp({
         copy={copy}
         onClose={() => setSubmissionOpen(false)}
         onCreated={(listing) => {
-          if (listing.approvedAt) setListings((current) => [listing, ...current]);
+          setUrl("");
+          if (listing.status === "approved") {
+            setListings((current) => [listing, ...current.filter((item) => item.id !== listing.id)]);
+          }
+          void refreshLeaderboard();
         }}
         onNotice={setNotice}
       />

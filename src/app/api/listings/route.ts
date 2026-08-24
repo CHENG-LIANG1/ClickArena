@@ -1,10 +1,15 @@
 import { nanoid } from "nanoid";
 import { type NextRequest, NextResponse } from "next/server";
+import { eq } from "drizzle-orm";
 import { z } from "zod";
 
 import { db } from "@/db/client";
 import { linkTargets, listings } from "@/db/schema";
-import { createLinkPreview } from "@/lib/link-preview";
+import {
+  canonicalizePublicUrl,
+  createLinkPreview,
+  normalizePublicUrl,
+} from "@/lib/link-preview";
 import { isSameOrigin } from "@/lib/request-identity";
 
 const schema = z.object({
@@ -24,6 +29,22 @@ export async function POST(request: NextRequest) {
   }
 
   try {
+    const canonicalUrl = canonicalizePublicUrl(
+      normalizePublicUrl(parsed.data.url),
+    ).toString();
+    const [existing] = await db
+      .select({ status: listings.status })
+      .from(listings)
+      .where(eq(listings.canonicalUrl, canonicalUrl))
+      .limit(1);
+
+    if (existing) {
+      return NextResponse.json(
+        { error: "already_submitted", existingStatus: existing.status },
+        { status: 409 },
+      );
+    }
+
     const preview = await createLinkPreview(parsed.data.url);
     const approved = process.env.AUTO_APPROVE_SUBMISSIONS === "true";
     const id = crypto.randomUUID();
@@ -31,7 +52,7 @@ export async function POST(request: NextRequest) {
       .toLowerCase()
       .replace(/[^a-z0-9\u4e00-\u9fff]+/g, "-")
       .replace(/^-|-$/g, "")
-      .slice(0, 40) || "ai-work"}-${nanoid(6).toLowerCase()}`;
+      .slice(0, 40) || "work"}-${nanoid(6).toLowerCase()}`;
 
     const created = await db.transaction(async (tx) => {
       const [listing] = await tx
@@ -45,12 +66,10 @@ export async function POST(request: NextRequest) {
           titleEn: parsed.data.title,
           descriptionZh: preview.description,
           descriptionEn: preview.description,
-          coverUrl: preview.imageUrl?.startsWith("/")
-            ? preview.imageUrl
-            : "/artworks/model-dreamwalk.png",
+          coverUrl: preview.imageUrl?.startsWith("/") ? preview.imageUrl : "",
           creatorName: parsed.data.creatorName,
           creatorHandle: preview.creatorHandle || `@${parsed.data.creatorName.replace(/\s+/g, "")}`,
-          category: preview.type === "website" ? "website" : "art",
+          category: preview.platform === "github" ? "code" : preview.type === "website" ? "website" : "art",
           status: approved ? "approved" : "pending",
           approvedAt: approved ? new Date() : null,
         })
@@ -78,6 +97,8 @@ export async function POST(request: NextRequest) {
           ...created.listing,
           approvedAt: created.listing.approvedAt?.toISOString() ?? null,
           primaryLinkTargetId: created.target.id,
+          primaryPlatform: preview.platform,
+          primaryLinkType: preview.type,
           totalVisits: 0,
           uniqueVisitors: 0,
         },
@@ -86,7 +107,8 @@ export async function POST(request: NextRequest) {
     );
   } catch (error) {
     const message = error instanceof Error ? error.message : "submission_failed";
-    const isDuplicate = message.includes("canonical_url") || message.includes("unique");
+    const code = typeof error === "object" && error && "code" in error ? error.code : null;
+    const isDuplicate = code === "23505" || message.includes("canonical_url") || message.includes("unique");
     return NextResponse.json(
       { error: isDuplicate ? "already_submitted" : "submission_failed" },
       { status: isDuplicate ? 409 : 500 },

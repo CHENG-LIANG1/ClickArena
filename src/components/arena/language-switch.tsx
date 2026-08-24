@@ -9,7 +9,7 @@ export function LanguageSwitch({
   onChange: (locale: Locale) => void;
 }) {
   return (
-    <div className="language-switch" aria-label="Language / 语言">
+    <div className="language-switch" role="group" aria-label="Language / 语言">
       <Button
         variant="ghost"
         size="xs"
@@ -20,7 +20,6 @@ export function LanguageSwitch({
       >
         中
       </Button>
-      <span aria-hidden="true">/</span>
       <Button
         variant="ghost"
         size="xs"

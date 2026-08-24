@@ -1,6 +1,6 @@
 # Click Arena
 
-A bilingual, permanent AI-work leaderboard. Human visitors can repeatedly boost the work they like; every accepted click is stored as an event and contributes to the all-time ranking. External work visits, site page views, anonymous visitors, sessions, and live presence are measured separately.
+A bilingual, permanent work leaderboard. Human visitors can repeatedly boost the work they like; every accepted click is stored as an event and contributes to the all-time ranking. External work visits, site page views, anonymous visitors, sessions, and live presence are measured separately.
 
 ## Stack
 
@@ -38,7 +38,7 @@ npm run db:seed
 
 ## Product behavior
 
-- Supported cards: Xiaohongshu post/profile, X post/profile, and general websites.
+- Supported cards: GitHub repository/profile, Xiaohongshu post/profile, X post/profile, and general websites.
 - Ranking: accepted boosts descending; when tied, the earlier work to reach that total ranks first.
 - Boosts: repeated human clicks are allowed, interaction IDs are idempotent, and obvious burst/replay traffic is stored but excluded.
 - Analytics: site PV/UV, anonymous sessions, live presence, boosts, and each link target's total/unique visits.
@@ -54,9 +54,10 @@ Next.js route handlers as the server-only API layer:
 - `DIRECT_URL`: Supabase Direct or Session connection on port `5432` for
   Drizzle migrations.
 - `VISITOR_HASH_SALT`: a long random production secret.
-- `AUTO_APPROVE_SUBMISSIONS=false` until moderation is ready.
+- `AUTO_APPROVE_SUBMISSIONS=true` adds new submissions to the arena immediately.
 - `SUPPORT_ENABLED=false` until donation QR assets are supplied.
 
 Run `npm run db:migrate` and `npm run db:seed` once against the Supabase project,
-then add the same runtime variables to Vercel. Database credentials stay
-server-only and must never use a `NEXT_PUBLIC_` prefix.
+then add the same runtime variables to Vercel. The seed command only initializes
+zero-valued site counters; it never inserts sample listings. Database credentials
+stay server-only and must never use a `NEXT_PUBLIC_` prefix.
